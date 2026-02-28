@@ -1,117 +1,216 @@
-export const dynamic = 'force-dynamic'
+import { NextRequest, NextResponse } from "next/server"
+import { createClient } from "@supabase/supabase-js"
 
-import { NextResponse } from 'next/server'
-import { createClient } from '@supabase/supabase-js'
+const SUPABASE_URL =
+  process.env.NEXT_PUBLIC_SUPABASE_URL || "https://placeholder.supabase.co"
+const SUPABASE_ANON_KEY =
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "placeholder-key"
 
-const TOOLS = [
+const MCP_TOOLS = [
   {
-    name: 'list_invoices',
-    description: 'List invoices with optional status filter',
-    inputSchema: { type: 'object', properties: { status: { type: 'string', enum: ['draft', 'sent', 'paid', 'overdue'] }, limit: { type: 'number' } } }
+    name: "list_pages",
+    description: "List wiki pages",
+    parameters: { space_id: "optional space UUID" },
   },
   {
-    name: 'get_invoice',
-    description: 'Get a single invoice by ID',
-    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }
+    name: "get_page",
+    description: "Get a page by ID",
+    parameters: { page_id: "page UUID" },
   },
   {
-    name: 'create_invoice',
-    description: 'Create a new invoice',
-    inputSchema: { type: 'object', properties: { client_name: { type: 'string' }, client_email: { type: 'string' }, line_items: { type: 'array' }, due_date: { type: 'string' }, notes: { type: 'string' } }, required: ['client_name'] }
+    name: "create_page",
+    description: "Create a new page",
+    parameters: {
+      space_id: "space UUID",
+      title: "string",
+      content: "markdown string",
+      parent_id: "optional parent page UUID",
+    },
   },
   {
-    name: 'get_invoice_summary',
-    description: 'Get summary stats: total revenue, outstanding, count by status',
-    inputSchema: { type: 'object', properties: {} }
-  },
-  {
-    name: 'mark_invoice_paid',
-    description: 'Mark an invoice as paid',
-    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }
+    name: "search_pages",
+    description: "Search pages by text",
+    parameters: { query: "search string" },
   },
 ]
 
-const demoInvoices = [
-  { id: 'inv_1', invoice_number: 'INV-001', client_name: 'Acme Corp', total: 1500, status: 'paid' },
-  { id: 'inv_2', invoice_number: 'INV-002', client_name: 'Globex Inc', total: 3200, status: 'sent' },
-  { id: 'inv_3', invoice_number: 'INV-003', client_name: 'Initech', total: 850, status: 'draft' },
-]
-
-function getClient() {
-  const u = process.env.NEXT_PUBLIC_SUPABASE_URL || ''
-  const k = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-  return u && k ? createClient(u, k) : null
+function getSupabaseClient(token: string) {
+  return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    global: {
+      headers: { Authorization: `Bearer ${token}` },
+    },
+  })
 }
 
+function getToken(request: NextRequest): string {
+  return (
+    request.headers.get("authorization")?.replace("Bearer ", "").trim() || ""
+  )
+}
+
+// GET /api/mcp - return tool definitions for MCP discovery
 export async function GET() {
-  return NextResponse.json({ name: 'Henry Invoices MCP', version: '1.0.0', tools: TOOLS.map(t => t.name) })
+  return NextResponse.json({ tools: MCP_TOOLS })
 }
 
-export async function POST(req: Request) {
+// POST /api/mcp - execute a tool
+export async function POST(request: NextRequest) {
+  const token = getToken(request)
+  if (!token) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+  }
+
+  const supabase = getSupabaseClient(token)
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser(token)
+
+  if (authError || !user) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+  }
+
+  let body: { tool?: string; params?: Record<string, unknown> }
   try {
-    const { method, id, params } = await req.json()
+    body = await request.json()
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 })
+  }
 
-    if (method === 'initialize') {
-      return NextResponse.json({ jsonrpc: '2.0', id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'henry-invoices', version: '1.0.0' } } })
-    }
+  const { tool, params = {} } = body
 
-    if (method === 'tools/list') {
-      return NextResponse.json({ jsonrpc: '2.0', id, result: { tools: TOOLS } })
-    }
+  if (!tool) {
+    return NextResponse.json({ error: "Missing 'tool' field" }, { status: 400 })
+  }
 
-    if (method === 'tools/call') {
-      const { name, arguments: args } = params
-      const sb = getClient()
-      let result: unknown = { demo: true, message: 'Demo mode — connect Supabase for live data' }
+  switch (tool) {
+    case "list_pages": {
+      const space_id = params.space_id as string | undefined
 
-      if (name === 'list_invoices') {
-        if (sb) {
-          let q = sb.from('invoices').select('*').order('created_at', { ascending: false }).limit(args?.limit || 50)
-          if (args?.status) q = q.eq('status', args.status)
-          const { data } = await q
-          result = data || []
-        } else {
-          let data = demoInvoices
-          if (args?.status) data = data.filter((i) => i.status === args.status)
-          result = data
-        }
-      } else if (name === 'get_invoice') {
-        if (sb) {
-          const { data } = await sb.from('invoices').select('*').eq('id', args.id).single()
-          result = data || { error: 'Not found' }
-        } else {
-          result = demoInvoices.find(i => i.id === args.id) || { error: 'Not found' }
-        }
-      } else if (name === 'create_invoice') {
-        if (sb) {
-          const { data } = await sb.from('invoices').insert({ ...args, status: 'draft', issue_date: new Date().toISOString().slice(0, 10) }).select().single()
-          result = data
-        } else {
-          result = { id: `inv_${Date.now()}`, ...args, status: 'draft', demo: true }
-        }
-      } else if (name === 'get_invoice_summary') {
-        if (sb) {
-          const { data } = await sb.from('invoices').select('status,total')
-          const invoices = data || []
-          result = { total_revenue: invoices.filter((i: { status: string; total: number }) => i.status === 'paid').reduce((s: number, i: { total: number }) => s + i.total, 0), outstanding: invoices.filter((i: { status: string; total: number }) => i.status === 'sent').reduce((s: number, i: { total: number }) => s + i.total, 0), counts: invoices.reduce((acc: Record<string, number>, i: { status: string }) => { acc[i.status] = (acc[i.status] || 0) + 1; return acc }, {}) }
-        } else {
-          result = { total_revenue: 1500, outstanding: 3200, counts: { paid: 1, sent: 1, draft: 1 }, demo: true }
-        }
-      } else if (name === 'mark_invoice_paid') {
-        if (sb) {
-          const { data } = await sb.from('invoices').update({ status: 'paid', paid_at: new Date().toISOString() }).eq('id', args.id).select().single()
-          result = data
-        } else {
-          result = { id: args.id, status: 'paid', demo: true }
-        }
+      let query = supabase
+        .from("pages")
+        .select(
+          "id, title, content, parent_id, space_id, updated_at, spaces(id, name, icon)"
+        )
+        .order("updated_at", { ascending: false })
+        .limit(100)
+
+      if (space_id) {
+        query = query.eq("space_id", space_id)
       }
 
-      return NextResponse.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] } })
+      const { data, error } = await query
+      if (error) {
+        return NextResponse.json({ error: error.message }, { status: 500 })
+      }
+
+      return NextResponse.json({ result: data || [] })
     }
 
-    return NextResponse.json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } })
-  } catch (e: unknown) {
-    const msg = e instanceof Error ? e.message : 'Unknown error'
-    return NextResponse.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: msg } }, { status: 400 })
+    case "get_page": {
+      const page_id = params.page_id as string | undefined
+      if (!page_id) {
+        return NextResponse.json(
+          { error: "page_id is required" },
+          { status: 400 }
+        )
+      }
+
+      const { data, error } = await supabase
+        .from("pages")
+        .select(
+          "id, title, content, parent_id, space_id, updated_at, created_at, spaces(id, name, icon)"
+        )
+        .eq("id", page_id)
+        .single()
+
+      if (error) {
+        return NextResponse.json({ error: "Page not found" }, { status: 404 })
+      }
+
+      return NextResponse.json({ result: data })
+    }
+
+    case "create_page": {
+      const space_id = params.space_id as string | undefined
+      const title = params.title as string | undefined
+      const content = params.content as string | undefined
+      const parent_id = params.parent_id as string | undefined
+
+      if (!space_id || !title) {
+        return NextResponse.json(
+          { error: "space_id and title are required" },
+          { status: 400 }
+        )
+      }
+
+      // Verify ownership
+      const { data: space, error: spaceError } = await supabase
+        .from("spaces")
+        .select("id")
+        .eq("id", space_id)
+        .eq("user_id", user.id)
+        .single()
+
+      if (spaceError || !space) {
+        return NextResponse.json(
+          { error: "Space not found or access denied" },
+          { status: 403 }
+        )
+      }
+
+      const { data: newPage, error: insertError } = await supabase
+        .from("pages")
+        .insert({
+          space_id,
+          title,
+          content: content || null,
+          parent_id: parent_id || null,
+          user_id: user.id,
+        })
+        .select()
+        .single()
+
+      if (insertError) {
+        return NextResponse.json(
+          { error: insertError.message },
+          { status: 500 }
+        )
+      }
+
+      return NextResponse.json({ result: newPage })
+    }
+
+    case "search_pages": {
+      const query = params.query as string | undefined
+      if (!query) {
+        return NextResponse.json(
+          { error: "query is required" },
+          { status: 400 }
+        )
+      }
+
+      const { data, error } = await supabase
+        .from("pages")
+        .select(
+          "id, title, content, parent_id, space_id, updated_at, spaces(id, name, icon)"
+        )
+        .or(`title.ilike.%${query}%,content.ilike.%${query}%`)
+        .limit(20)
+
+      if (error) {
+        return NextResponse.json({ error: error.message }, { status: 500 })
+      }
+
+      return NextResponse.json({ result: data || [] })
+    }
+
+    default:
+      return NextResponse.json(
+        {
+          error: `Unknown tool: ${tool}. Available tools: ${MCP_TOOLS.map((t) => t.name).join(", ")}`,
+        },
+        { status: 400 }
+      )
   }
 }
